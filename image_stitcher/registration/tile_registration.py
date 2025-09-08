@@ -55,6 +55,7 @@ from ._stage_model import replace_invalid_translations
 from ._translation_computation import interpret_translation
 from ._translation_computation import multi_peak_max
 from ._translation_computation import pcm
+from ._tensor_backend import TensorBackend, create_tensor_backend
 
 # Set start method to 'spawn' for CUDA safety in multiprocessing
 # 'fork' (default on linux) can cause issues with CUDA context
@@ -244,7 +245,8 @@ def process_neighborhood_batch(
     selected_tiff_paths: List[Path],
     all_filenames: List[str],
     master_grid: pd.DataFrame,
-    edge_width: int
+    edge_width: int,
+    backend: TensorBackend
 ) -> Dict[int, Dict[str, Dict[str, float]]]:
     """Process translations for a batch of neighborhoods."""
     
@@ -276,7 +278,8 @@ def process_neighborhood_batch(
                 batch_image_array[left_batch_idx],  # i1 (left image)
                 batch_image_array[center_batch_idx],  # i2 (center image)
                 "left",
-                full_sizeY, full_sizeX, edge_width
+                full_sizeY, full_sizeX, edge_width,
+                backend
             )
             
             if translation_result is not None:
@@ -295,7 +298,8 @@ def process_neighborhood_batch(
                 batch_image_array[top_batch_idx],   # i1 (top image)
                 batch_image_array[center_batch_idx], # i2 (center image)  
                 "top",
-                full_sizeY, full_sizeX, edge_width
+                full_sizeY, full_sizeX, edge_width,
+                backend
             )
             
             if translation_result is not None:
@@ -311,7 +315,8 @@ def compute_single_translation(
     image1_full: np.ndarray,
     image2_full: np.ndarray, 
     direction: str,
-    full_sizeY: int, full_sizeX: int, edge_width: int
+    full_sizeY: int, full_sizeX: int, edge_width: int,
+    backend: TensorBackend
 ) -> Optional[Tuple[float, float, float]]:
     """Compute translation between two images for given direction."""
     
@@ -338,15 +343,16 @@ def compute_single_translation(
         edge_sizeY, edge_sizeX = edge1.shape
         
         # PCM and peak finding on edges
-        PCM_on_edges = pcm(edge1, edge2).real
+        PCM_on_edges = pcm(edge1, edge2, backend=backend).real
         lims_edge_relative = np.array([[-edge_sizeY, edge_sizeY], [-edge_sizeX, edge_sizeX]])
         
-        yins_edge, xins_edge, _ = multi_peak_max(PCM_on_edges)
+        yins_edge, xins_edge, _ = multi_peak_max(PCM_on_edges, backend=backend)
         
         # interpret_translation
         ncc_val, y_best_edge_relative, x_best_edge_relative = interpret_translation(
             edge1, edge2, yins_edge, xins_edge, 
-            *lims_edge_relative[0], *lims_edge_relative[1]
+            *lims_edge_relative[0], *lims_edge_relative[1],
+            backend=backend
         )
         
         # Convert to global coordinates
@@ -403,12 +409,17 @@ def register_tiles_batched(
     overlap_diff_threshold: float = 10,
     pou: float = 3,
     ncc_threshold: float = 0.5,
-    z_slice_to_keep: Optional[int] = 0
+    z_slice_to_keep: Optional[int] = 0,
+    tensor_engine: Optional[str] = None
 ) -> Tuple[pd.DataFrame, dict]:
     """Register tiles using memory-constrained batched processing."""
     
     if not selected_tiff_paths:
         return pd.DataFrame(), {}
+    
+    # Create tensor backend
+    backend = create_tensor_backend(tensor_engine)
+    print(f"Using tensor engine: {backend.name}")
     
     # Calculate safe batch size
     batch_size = calculate_safe_batch_size(selected_tiff_paths[0])
@@ -565,7 +576,7 @@ def register_tiles_batched(
         # Process all neighborhoods in this batch
         translation_results = process_neighborhood_batch(
             neighborhood_batch, batch_images, needed_indices, selected_tiff_paths, 
-            all_filenames, master_grid, edge_width
+            all_filenames, master_grid, edge_width, backend
         )
         
         print(f"DEBUG: Computed translations for {len(translation_results)} neighborhoods")
@@ -1668,7 +1679,8 @@ def register_and_update_coordinates(
     ncc_threshold: float = 0.5,
     skip_backup: bool = False,
     z_slice_for_registration: Optional[int] = 0,
-    edge_width: int = DEFAULT_EDGE_WIDTH
+    edge_width: int = DEFAULT_EDGE_WIDTH,
+    tensor_engine: Optional[str] = None
 ) -> pd.DataFrame:
     """Register tiles and update stage coordinates for all regions.
     
@@ -1765,6 +1777,12 @@ def register_and_update_coordinates(
             if fov_info and fov_info['region'] == region:
                 region_paths.append(path)
         
+        # Sort by FOV number to ensure correct grid clustering
+        def extract_fov_number(path):
+            fov_info = parse_filename_fov_info(path.name)
+            return fov_info['fov'] if fov_info else 0
+        region_paths.sort(key=extract_fov_number)
+        
         if not region_paths:
             print(f"No images found for region {region}, skipping")
             continue
@@ -1831,7 +1849,8 @@ def register_and_update_coordinates(
                 overlap_diff_threshold=overlap_diff_threshold,
                 pou=pou,
                 ncc_threshold=ncc_threshold,
-                z_slice_to_keep=z_slice_for_registration
+                z_slice_to_keep=z_slice_for_registration,
+                tensor_engine=tensor_engine
             )
             
             # Calculate pixel size
@@ -1861,23 +1880,16 @@ def register_and_update_coordinates(
             print(f"Error processing region {region}: {e}")
             # Clean up GPU memory after error
             try:
-                import cupy as cp
-                # Reset CUDA device
-                cp.cuda.Device().synchronize()
-                cp.cuda.runtime.deviceReset()
-                # Free memory pools
+                backend = create_tensor_backend()
+                backend.cleanup_memory()
             except:
                 pass
             continue
         
         # Force GPU memory cleanup between regions
         try:
-            import cupy as cp
-            mempool = cp.get_default_memory_pool()
-            pinned_mempool = cp.get_default_pinned_memory_pool()
-            mempool.free_all_blocks()
-            pinned_mempool.free_all_blocks()
-            cp.cuda.Device().synchronize()
+            backend = create_tensor_backend()
+            backend.cleanup_memory()
         except:
             pass
     
@@ -1894,7 +1906,8 @@ def process_multiple_timepoints(
     overlap_diff_threshold: float = 10,
     pou: float = 3,
     ncc_threshold: float = 0.5,
-    edge_width: int = DEFAULT_EDGE_WIDTH
+    edge_width: int = DEFAULT_EDGE_WIDTH,
+    tensor_engine: Optional[str] = None
 ) -> Dict[int, pd.DataFrame]:
     """Process multiple timepoints from a directory.
     
@@ -1963,7 +1976,8 @@ def process_multiple_timepoints(
                 ncc_threshold=ncc_threshold,
                 skip_backup=True,  # Skip backup since we already made one
                 z_slice_for_registration=0,
-                edge_width=edge_width
+                edge_width=edge_width,
+                tensor_engine=tensor_engine
             )
             results[timepoint] = updated_coords
             print(f"Successfully processed timepoint {timepoint}")
